@@ -1,5 +1,5 @@
 from pathlib import Path
-import os, io, tempfile, re
+import os, io, tempfile, re,gc
 import numpy as np
 import pandas as pd
 import mne
@@ -213,6 +213,130 @@ def read_events(path, run_number=None):
     return out
 
 def prepare(bdf, events_file):
+    # Load BDF using a disk-backed temporary file instead of
+    # loading the entire recording into RAM.
+    preload_path = str(bdf.parent / "eeg_preload.dat")
+
+    raw = mne.io.read_raw_bdf(
+        bdf,
+        preload=preload_path,
+        verbose=False
+    )
+
+    if abs(raw.info["sfreq"] - RAW_SFREQ) > 1e-6:
+        raise ValueError(
+            f"Expected 2048 Hz raw EEG, got {raw.info['sfreq']} Hz."
+        )
+
+    missing = [c for c in CHANNELS if c not in raw.ch_names]
+
+    if missing:
+        raise ValueError("Missing channels: " + ", ".join(missing))
+
+    # Select only the required 32 channels BEFORE further processing.
+    raw.pick(CHANNELS)
+
+    run_number = extract_run_number(bdf.name, events_file.name)
+    event_rows = read_events(events_file, run_number)
+
+    if event_rows is None:
+        event_rows = []
+
+        for ann_onset, ann_desc in zip(
+            raw.annotations.onset,
+            raw.annotations.description
+        ):
+            text = str(ann_desc).strip().lower()
+
+            value = (
+                2 if text in ("2", "target", "t", "target event")
+                else 1 if text in (
+                    "1", "0", "nontarget", "non-target",
+                    "non_target", "nt", "non target"
+                )
+                else None
+            )
+
+            if value is not None:
+                event_rows.append([
+                    int(round(float(ann_onset) * RAW_SFREQ)),
+                    0,
+                    value,
+                    RUN_COMMANDS.get(run_number)
+                ])
+
+        if not event_rows:
+            raise ValueError(
+                "No usable timing information found in the events file "
+                "or BDF annotations."
+            )
+
+    events = np.asarray(
+        [[r[0], r[1], r[2]] for r in event_rows],
+        dtype=int
+    )
+
+    raw.filter(0.1, 30.0, verbose=False)
+    raw.notch_filter(50.0, verbose=False)
+    raw.set_eeg_reference("average", projection=False, verbose=False)
+    raw.resample(SFREQ, verbose=False)
+
+    events[:, 0] = np.round(
+        events[:, 0] * SFREQ / RAW_SFREQ
+    ).astype(int)
+
+    epochs = mne.Epochs(
+        raw,
+        events,
+        event_id={"NonTarget": 1, "Target": 2},
+        tmin=TMIN,
+        tmax=TMAX,
+        baseline=(TMIN, 0),
+        preload=True,
+        reject_by_annotation=True,
+        verbose=False
+    )
+
+    # Avoid creating an additional copy of all epoch data.
+    X = epochs.get_data(copy=False)
+
+    y = (epochs.events[:, 2] == 2).astype(int)
+
+    if len(X) == 0:
+        raise ValueError("No usable epochs remained.")
+
+    all_event_commands = [r[3] for r in event_rows]
+
+    epoch_commands = [
+        all_event_commands[int(idx)]
+        for idx in epochs.selection
+    ]
+
+    epoch_onsets = epochs.events[:, 0].astype(float) / SFREQ
+
+    # Create only the model input window, directly as float32.
+    model_X = np.empty(
+        (len(X), 32, 154, 1),
+        dtype=np.float32
+    )
+
+    for i in range(len(X)):
+        epoch = X[i, :, 26:180]
+
+        mean = epoch.mean()
+        std = epoch.std()
+
+        model_X[i, :, :, 0] = (
+            epoch - mean
+        ) / (std + 1e-6)
+
+    return (
+        model_X,
+        y,
+        epoch_commands,
+        run_number,
+        epoch_onsets
+    )
     raw=mne.io.read_raw_bdf(bdf, preload=True, verbose=False)
     if abs(raw.info["sfreq"]-RAW_SFREQ)>1e-6:
         raise ValueError(f"Expected 2048 Hz raw EEG, got {raw.info['sfreq']} Hz.")
@@ -287,7 +411,11 @@ async def predict(eeg_file: UploadFile=File(...), events_file: UploadFile=File(.
         b.write_bytes(await eeg_file.read()); e.write_bytes(await events_file.read())
         try:
             X,y,event_commands,run_number,epoch_onsets=prepare(b,e)
-            p=model.predict(X,verbose=0).reshape(-1)
+            p = model.predict(
+    X,
+    batch_size=8,
+    verbose=0
+).reshape(-1)
             pred=(p>=THRESHOLD).astype(int)
             results=[]
             appliance_state={"light":False,"telephone":False,"window":False,"door":False,"tv":False,"radio":False}
@@ -342,7 +470,7 @@ async def predict(eeg_file: UploadFile=File(...), events_file: UploadFile=File(.
 
             last_action=appliance_actions[-1] if appliance_actions else None
             has_explicit_commands=any(x is not None for x in event_commands)
-            return {
+            response = {
                 "eeg_file":eeg_file.filename,"events_file":events_file.filename,
                 "epochs":len(results),"predicted_target_count":int(pred.sum()),
                 "predicted_nontarget_count":int((pred==0).sum()),
