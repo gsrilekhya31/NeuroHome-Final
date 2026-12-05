@@ -1,0 +1,4 @@
+Required trained model file: p300_best_eegnet.keras
+
+Place the trained EEGNet model in this folder, or set the NEUROHOME_MODEL environment variable to its full path.
+The supplied ZIPs did not contain the trained model weights. Pure Transformer is intentionally not included.
